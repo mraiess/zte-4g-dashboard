@@ -471,7 +471,7 @@
         <button id="alertsBtn" class="alertsBtn">Alerts: off</button>
       </div>
       <div class="ctrlStatus" id="ctrlStatus">Pick a band or reconnect the session.</div>
-      <div class="hint">Band changes drop the link for 10–30 s. Auto lets the router pick the best LTE band (B3/B20).</div>
+      <div class="hint">Band changes drop the link for 10–60 s. If the new band fails, the previous band is restored automatically. Auto lets the router pick the best LTE band (B3/B20).</div>
     </section>
 
     <!-- latency -->
@@ -1869,12 +1869,17 @@ async function applyBand(key) {
     });
     const j = await res.json();
     if (!j.ok) throw new Error(j.error || 'failed');
-    if (j.connected) {
-      setCtrl('Connected on ' + label + (j.status && j.status.wan_active_band ? ' · ' + j.status.wan_active_band : ''), 'good');
+    const actual = j.status && j.status.wan_active_band ? j.status.wan_active_band : '';
+    if (j.rolledBack) {
+      setCtrl('No signal on ' + label + '. Restored ' + (actual || 'previous band') + '.', 'bad');
+      addEvent('bad', 'Band ' + label + ' failed; restored ' + (actual || 'previous band'));
+    } else if (j.connected && j.matches !== false) {
+      setCtrl('Connected on ' + label + (actual ? ' · ' + actual : ''), 'good');
+      addEvent('good', 'Band ' + label + ' connected' + (actual ? ' · ' + actual : ''));
     } else {
       setCtrl('No connection on ' + label + '. Pick another band or Auto.', 'bad');
+      addEvent('bad', 'Band ' + label + ' no connection');
     }
-    addEvent(j.connected ? 'good' : 'bad', 'Band ' + label + (j.connected ? ' connected' : ' no connection'));
     $('ctrlChip').textContent = 'live';
     $('ctrlChip').className = 'chip';
     await tick();

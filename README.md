@@ -168,7 +168,9 @@ the router.
 
 ## Firmware notes
 
-- **Band changes drop the link for 10–30 s.** `Auto` is the router's all-LTE
+- **Band changes drop the link for 10–60 s.** The dashboard waits for the real
+  disconnect, verifies the router accepted the band lock, and restores the
+  previous lock if the new band does not connect. `Auto` is the router's all-LTE
   preset (`0x2000080044`, B3/B7/B20/B38). B20 can report
   `LIMITED_SERVICE_LTE` while B3 still carries data. If the link falls back to
   slow WCDMA/3G, choose **Auto** and reconnect to recover LTE. B7 had no

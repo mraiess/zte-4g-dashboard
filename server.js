@@ -53,7 +53,7 @@ try { ROUTER_HOST = new URL(ROUTER).hostname; } catch (_) { /* keep default */ }
 
 const CMD = [
   'network_type', 'network_provider', 'signalbar',
-  'lte_rsrp', 'lte_rsrq', 'lte_sinr', 'lte_rssi', 'lte_band', 'wan_active_band',
+  'lte_rsrp', 'lte_rsrq', 'lte_sinr', 'lte_rssi', 'lte_band', 'wan_active_band', 'lte_band_lock',
   'lte_pci', 'wan_active_channel',
   'ppp_status', 'wan_ipaddr', 'wan_netmask', 'wan_gateway', 'wan_connect_status',
   'ppp_dial_conn_fail_counter', 'modem_main_state',
@@ -328,31 +328,119 @@ async function getSettings() {
   };
 }
 
+async function waitDisconnected(maxMs) {
+  const end = Date.now() + maxMs;
+  let st = null;
+  while (Date.now() < end) {
+    st = await fetchStatusFresh();
+    if (st && st.ppp_status === 'ppp_disconnected') return st;
+    await sleep(1000);
+  }
+  return st;
+}
+
+async function waitForBand(wanted, maxMs) {
+  const end = Date.now() + maxMs;
+  let st = null;
+  while (Date.now() < end) {
+    st = await fetchStatusFresh();
+    if (st && st.ppp_status === 'ppp_connected' && String(st.wan_active_band || '').toUpperCase().includes(wanted)) return st;
+    await sleep(1500);
+  }
+  return st;
+}
+
+function setBandLock(mask) {
+  return routerSet('isTest=false&goformId=SET_NETWORK_BAND_LOCK&is_gw_band=0&wcdma_band_lock=0' +
+    '&is_lte_band=1&lte_band_lock=' + encodeURIComponent(mask));
+}
+
+async function connectAndWait() {
+  await routerSet('isTest=false&goformId=CONNECT_NETWORK');
+  return waitConnected(75000);
+}
+
+async function restoreBand(previousMask) {
+  if (!previousMask) return null;
+  await routerSet('isTest=false&goformId=DISCONNECT_NETWORK');
+  const off = await waitDisconnected(15000);
+  if (!off || off.ppp_status !== 'ppp_disconnected') return null;
+  const r = await setBandLock(previousMask);
+  if (!r || String(r.result) !== 'success') return null;
+  await sleep(1200);
+  return connectAndWait();
+}
+
+let bandBusy = false;
+let bandCoolUntil = 0;
+const BAND_COOLDOWN_MS = 15000;
+
 async function setBand(key) {
   const mask = BAND_MASKS[key];
   if (!mask) throw new Error('Unknown band: ' + key);
+  if (bandBusy) {
+    const err = new Error('A band change is already in progress');
+    err.statusCode = 409;
+    throw err;
+  }
+  if (Date.now() < bandCoolUntil) {
+    const err = new Error('Wait ' + Math.ceil((bandCoolUntil - Date.now()) / 1000) + 's before changing band again');
+    err.statusCode = 429;
+    throw err;
+  }
 
-  await login();
-  await routerPost('/goform/goform_set_cmd_process', 'isTest=false&goformId=DISCONNECT_NETWORK');
-  await sleep(2500);
+  bandBusy = true;
+  let previousMask = null;
+  let touched = false;
+  try {
+    const lock = await getOnce('lte_band_lock', false);
+    previousMask = lock && lock.lte_band_lock ? String(lock.lte_band_lock) : null;
 
-  await login();
-  const r = await routerPost('/goform/goform_set_cmd_process',
-    'isTest=false&goformId=SET_NETWORK_BAND_LOCK&is_gw_band=0&wcdma_band_lock=0' +
-    '&is_lte_band=1&lte_band_lock=' + encodeURIComponent(mask));
-  await sleep(1200);
+    await routerSet('isTest=false&goformId=DISCONNECT_NETWORK');
+    const off = await waitDisconnected(20000);
+    if (!off || off.ppp_status !== 'ppp_disconnected') throw new Error('Router did not disconnect; band not changed');
+    touched = true;
 
-  await login();
-  await routerPost('/goform/goform_set_cmd_process', 'isTest=false&goformId=CONNECT_NETWORK');
+    const r = await setBandLock(mask);
+    if (!r || String(r.result) !== 'success') {
+      throw new Error('Router rejected band lock: ' + JSON.stringify(r));
+    }
+    await sleep(1200);
 
-  const st = await waitConnected(45000);
-  return {
-    band: key,
-    mask,
-    setResult: r.json,
-    connected: !!(st && st.ppp_status === 'ppp_connected'),
-    status: st,
-  };
+    let st = await connectAndWait();
+    const connected = !!(st && st.ppp_status === 'ppp_connected');
+    const wanted = key === 'auto' ? '' : 'BAND ' + key.slice(1);
+    if (connected && wanted && !String(st.wan_active_band || '').toUpperCase().includes(wanted)) {
+      st = await waitForBand(wanted, 12000);
+    }
+    const active = (st && st.wan_active_band) || '';
+    const matches = !wanted || active.toUpperCase().includes(wanted);
+    if (connected && matches) {
+      return { band: key, mask, previousMask, setResult: r, connected: true, matches: true, status: st };
+    }
+
+    const reason = connected ? 'Connected on ' + (active || 'unknown band') + ' instead of ' + key.toUpperCase() : 'No connection after 75 s';
+    if (previousMask) {
+      const back = await restoreBand(previousMask);
+      return {
+        band: key, mask, previousMask, setResult: r, connected: false, matches: false,
+        rolledBack: true, restored: !!(back && back.ppp_status === 'ppp_connected'),
+        error: reason + '; restored previous band lock',
+        status: back || st,
+      };
+    }
+    return { band: key, mask, previousMask, setResult: r, connected, matches, error: reason, status: st };
+  } catch (err) {
+    let restored = false;
+    if (touched && previousMask) {
+      try { const back = await restoreBand(previousMask); restored = !!(back && back.ppp_status === 'ppp_connected'); } catch (_) { /* best effort */ }
+      err.message += restored ? '; previous band restored' : '; previous band restore failed';
+    }
+    throw err;
+  } finally {
+    bandBusy = false;
+    bandCoolUntil = Date.now() + BAND_COOLDOWN_MS;
+  }
 }
 
 async function doReconnect() {
@@ -1217,7 +1305,7 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, 404, { ok: false, error: 'Not found' });
   } catch (err) {
-    sendJson(res, 500, { ok: false, error: String((err && err.message) || err) });
+    sendJson(res, (err && err.statusCode) || 500, { ok: false, error: String((err && err.message) || err) });
   }
 });
 
